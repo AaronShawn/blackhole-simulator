@@ -14,6 +14,7 @@
 import * as THREE from '../vendor/three.module.js';
 import { OrbitControls } from '../vendor/OrbitControls.js';
 import * as SH from './shaders.js';
+import { detectGPU } from './gpu.js';
 
 // ------------------------------------------------------------------ params ---
 const DEFAULTS = {
@@ -100,6 +101,23 @@ const isWebGL2 = renderer.capabilities.isWebGL2;
 const halfFloatRT = renderer.extensions.has('EXT_color_buffer_float') ||
                     renderer.extensions.has('EXT_color_buffer_half_float');
 const HDR_TYPE = halfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType;
+// Vendor / tier detection (NVIDIA, AMD, Intel & AMD integrated, software) and
+// the per-adapter pixel budgets derived from it — see web/src/gpu.js.
+const GPU = detectGPU(gl);
+
+// Page–Thorne peak flux normalisation: identical to ptRawFlux(1.5918219*rin, rin)
+// in the shader, evaluated once per parameter change on the CPU (uniform
+// uPTNorm) instead of twice per volumetric sample on the GPU.
+function ptPeakNorm(rin) {
+  const SQ3 = Math.sqrt(3.0);
+  const rc = 1.5918219 * rin;
+  const s = Math.sqrt(rc), si = Math.sqrt(rin);
+  const num = (s - SQ3) * (si + SQ3);
+  const den = (s + SQ3) * (si - SQ3);
+  const B = (s - si) - 0.5 * SQ3 * Math.log(Math.max(num / Math.max(den, 1e-20), 1e-20));
+  const uRed = Math.max(1.0 - 3.0 / rc, 1e-4);
+  return 1.5 * Math.pow(rc, -2.5) * B / (4.0 * Math.PI * rc * uRed);
+}
 
 // ------------------------------------------------------------------ camera ---
 const camera = new THREE.PerspectiveCamera(P.fov, 1, 0.05, 20000);
@@ -165,6 +183,7 @@ const geoUniforms = {
   uKepler: { value: P.kepler },
   uDoppler: { value: P.doppler },
   uFluxModel: { value: P.fluxModel },
+  uPTNorm: { value: 1.0 },
   uShowDisk: { value: P.showDisk },
   uShowStars: { value: P.showStars },
   uStarBright: { value: P.starBright },
@@ -228,9 +247,12 @@ function makeRT(w, h, type) {
 let rtScene, rtAccA, rtAccB, rtBright, rtTmp, rtB0, rtB1a, rtB1, rtB2a, rtB2;
 let accFlip = false;
 let SH_W = 1, SH_H = 1, CW = 1, CH = 1;
+// Requested renderScale clamped by the adapter's trace budget (EFF_SCALE <= P.renderScale).
+let EFF_SCALE = 1;
 
 function allocateTargets() {
-  let dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+  const caps = GPU.caps;
+  let dpr = Math.min(window.devicePixelRatio || 1, caps.dprCap);
   // The CSS box of the canvas is authoritative (100% of the viewport).  Using
   // getBoundingClientRect() instead of innerWidth/innerHeight keeps the drawing
   // buffer and the composited size identical even when WebView2 reports the
@@ -253,7 +275,7 @@ function allocateTargets() {
   const cssH = Math.max(2, Math.round(rect.height));
   // Keep the drawing buffer inside a sane budget: the geodesic pass is heavy
   // and oversized float targets can trip a GPU device loss on weaker adapters.
-  const MAX_PIXELS = 2.2e6;
+  const MAX_PIXELS = caps.maxPixels;
   if (cssW * cssH * dpr * dpr > MAX_PIXELS) {
     dpr = Math.max(0.7, Math.sqrt(MAX_PIXELS / (cssW * cssH)));
   }
@@ -261,8 +283,17 @@ function allocateTargets() {
   renderer.setSize(cssW, cssH, false);
   CW = Math.max(2, canvas.width | 0);
   CH = Math.max(2, canvas.height | 0);
-  SH_W = Math.max(2, Math.floor(CW * P.renderScale));
-  SH_H = Math.max(2, Math.floor(CH * P.renderScale));
+  // Per-adapter trace budget: the geodesic pass renders a full float target;
+  // discrete GPUs get the full range (up to 1.5x), integrated APUs are capped
+  // at 1.25x / 3.6 Mpx and software rasterisers at 1.0x / 1.0 Mpx so that no
+  // preset can trigger a TDR / device-loss.  EFF_SCALE is what is actually
+  // traced; P.renderScale keeps the user's request.
+  let scale = Math.min(P.renderScale, caps.maxRenderScale);
+  const budgetScale = Math.sqrt(caps.maxTracePixels / Math.max(1, CW * CH));
+  if (scale > budgetScale) scale = budgetScale;
+  EFF_SCALE = Math.max(0.1, scale);
+  SH_W = Math.max(2, Math.floor(CW * EFF_SCALE));
+  SH_H = Math.max(2, Math.floor(CH * EFF_SCALE));
 
   const dispose = (rt) => { if (rt) rt.dispose(); };
   dispose(rtScene); dispose(rtAccA); dispose(rtAccB);
@@ -335,7 +366,13 @@ function paramsKey() {
   return [P.maxSteps, P.tol, P.stepScale, P.escapeR, P.diskInner, P.diskOuter, P.diskThick,
           P.diskTemp, P.diskBright, P.diskOpacity, P.turb, P.spin, P.kepler, P.doppler,
           P.fluxModel, P.showDisk, P.showStars, P.starBright, P.colorMode, P.dispTMin, P.dispTMax,
-          P.renderScale, P.fov, P.paused].join(',');
+          P.renderScale, P.fov, P.paused, P.timeRate, P.accumulate].join(',');
+}
+
+// Post-processing-only parameters: they never require re-tracing the geodesics
+// or resetting the accumulator, they only need one fresh composite pass.
+function postKey() {
+  return [P.exposure, P.bloom, P.bloomThreshold, P.vignette, P.grain].join(',');
 }
 
 function camKey() {
@@ -376,6 +413,7 @@ function updateUniforms() {
   u.uKepler.value = P.kepler;
   u.uDoppler.value = P.doppler;
   u.uFluxModel.value = P.fluxModel;
+  u.uPTNorm.value = ptPeakNorm(Math.max(P.diskInner, 3.001));
   u.uShowDisk.value = P.showDisk;
   u.uShowStars.value = P.showStars;
   u.uStarBright.value = P.starBright;
@@ -391,9 +429,54 @@ function updateUniforms() {
   compMat.uniforms.uGrain.value = P.grain;
 }
 
+// ------------------------------------------------------ GPU frame timer ------
+// EXT_disjoint_timer_query_webgl2 measures the real GPU duration of the
+// pipeline independently of vsync / rAF, so autoQuality reacts to the shader's
+// actual cost on NVIDIA, AMD and integrated adapters alike instead of the
+// throttled frame interval.  Optional: silently disabled when unavailable.
+const timerExt = GPU.timerQuery ? gl.getExtension('EXT_disjoint_timer_query_webgl2') : null;
+const QUERY_RESULT = gl.QUERY_RESULT || 0x8866;
+const QUERY_RESULT_AVAILABLE = gl.QUERY_RESULT_AVAILABLE || 0x8867;
+const timerQueries = [];
+let gpuMs = 0;
+let timerTick = 0;
+
+function gpuTimerBegin() {
+  if (!timerExt || timerQueries.length > 8) return null;
+  const q = gl.createQuery();
+  if (!q) return null;
+  gl.beginQuery(timerExt.TIME_ELAPSED_EXT, q);
+  return q;
+}
+function gpuTimerEnd(q) {
+  if (!q) return;
+  gl.endQuery(timerExt.TIME_ELAPSED_EXT);
+  timerQueries.push(q);
+}
+function gpuTimerPoll() {
+  if (!timerExt) return false;
+  let disjoint = false;
+  try { disjoint = !!gl.getParameter(timerExt.GPU_DISJOINT_EXT); } catch (e) { return false; }
+  while (timerQueries.length) {
+    const q = timerQueries[0];
+    if (!gl.getQueryParameter(q, QUERY_RESULT_AVAILABLE)) break;
+    timerQueries.shift();
+    if (!disjoint) {
+      const ms = gl.getQueryParameter(q, QUERY_RESULT) / 1e6;
+      gpuMs = gpuMs > 0 ? gpuMs * 0.7 + ms * 0.3 : ms;
+    }
+    gl.deleteQuery(q);
+  }
+  return gpuMs > 0;
+}
+
 // ------------------------------------------------------------------ render ---
 function renderPipeline(target) {
   const canAccum = P.accumulate && (P.paused || P.timeRate === 0.0);
+  // Sample the GPU timer on every 3rd frame only: the queries are asynchronous
+  // but still cost a little time on some drivers, and autoQuality reacts on a
+  // 0.4 s cadence anyway.
+  const tq = (timerTick++ % 3 === 0) ? gpuTimerBegin() : null;
   // Pin the sample index to zero when the accumulation is off: a moving index
   // without averaging is temporal dithering, i.e. visible flicker.
   // ``jitterFrozen`` reproduces the pre-1.0.1 behaviour, where the index was
@@ -403,16 +486,24 @@ function renderPipeline(target) {
     : ((canAccum && !jitterFrozen) ? sampleIndex : 0.0);
   drawPass(geoMat, rtScene);
 
-  const prev = accFlip ? rtAccB : rtAccA;
-  const next = accFlip ? rtAccA : rtAccB;
-  blendMat.uniforms.tPrev.value = accReset ? rtScene.texture : prev.texture;
-  blendMat.uniforms.tCur.value = rtScene.texture;
-  blendMat.uniforms.uMix.value = (!canAccum || accReset) ? 1.0 : 1.0 / (accCount + 1.0);
-  drawPass(blendMat, next);
-  accFlip = !accFlip;
-  const base = next;
-  accCount = Math.min(accCount + 1, 4096);
-  if (canAccum) sampleIndex = Math.min(sampleIndex + 1, 4096);
+  // Running-mean accumulation only when the view is static.  While moving, the
+  // raw geodesic output is used directly, which also removes one full-res
+  // copy pass per frame.
+  let base;
+  if (canAccum) {
+    const prev = accFlip ? rtAccB : rtAccA;
+    const next = accFlip ? rtAccA : rtAccB;
+    blendMat.uniforms.tPrev.value = accReset ? rtScene.texture : prev.texture;
+    blendMat.uniforms.tCur.value = rtScene.texture;
+    blendMat.uniforms.uMix.value = accReset ? 1.0 : 1.0 / (accCount + 1.0);
+    drawPass(blendMat, next);
+    accFlip = !accFlip;
+    base = next;
+    accCount = Math.min(accCount + 1, 4096);
+    sampleIndex = Math.min(sampleIndex + 1, 4096);
+  } else {
+    base = rtScene;
+  }
   accReset = false;
 
   // bloom pyramid
@@ -451,11 +542,30 @@ function renderPipeline(target) {
   grainFrame++;
   drawPass(compMat, target || null);
   renderer.setRenderTarget(null);
+  gpuTimerEnd(tq);
 }
 
 // -------------------------------------------------------------------- loop ---
 let lastTime = performance.now();
 let fpsAccum = 0, fpsFrames = 0, fps = 0;
+let lastPostKey = '';
+// A paused still stops re-tracing once the moving average has this many
+// jittered samples: further frames add < 1/256 of a sample each and are
+// invisible, while each frame costs a full geodesic pass on the GPU.
+const IDLE_ACCUM = 256;
+let idleSkip = false, wasIdle = false;
+// Motion-adaptive resolution (autoQuality only): while the camera is moving
+// the trace runs at ``motionScale`` of the configured scale and is restored
+// (with a fresh accumulation) shortly after the interaction settles.
+let motionReduced = false, motionTimer = 0, motionSavedScale = 1.0;
+
+function motionRestore() {
+  if (!motionReduced) return;
+  motionReduced = false;
+  P.renderScale = motionSavedScale;
+  allocateTargets();
+  syncUI();
+}
 
 function tick() {
   requestAnimationFrame(tick);
@@ -480,27 +590,68 @@ function tick() {
 
   const pk = paramsKey();
   const ck = camKey();
-  if (pk !== lastParamsKey || ck !== lastCamKey) {
+  const camMoved = ck !== lastCamKey;
+  const canAccumNow = P.accumulate && (P.paused || P.timeRate === 0.0);
+  let dirty = false;
+  if (pk !== lastParamsKey || camMoved) {
     lastParamsKey = pk;
     lastCamKey = ck;
     resetAccumulation();
+    dirty = true;
+  }
+  const qk = postKey();
+  if (qk !== lastPostKey) { lastPostKey = qk; dirty = true; }
+
+  // Motion-adaptive resolution: when the user orbits / zooms, temporarily
+  // scale the trace down; the restore (and full-quality re-accumulation) is
+  // armed only after the camera has been still for ~320 ms, so wheel ticks and
+  // damping frames do not thrash allocations.
+  if (camMoved && P.autoQuality && !canAccumNow) {
+    if (!motionReduced && P.renderScale > 0.7) {
+      motionReduced = true;
+      motionSavedScale = P.renderScale;
+      P.renderScale = Math.max(GPU.caps.minScale, P.renderScale * GPU.caps.motionScale);
+      allocateTargets();
+      syncUI();
+    }
+    if (motionReduced) {
+      clearTimeout(motionTimer);
+      motionTimer = setTimeout(motionRestore, 320);
+    }
   }
 
-  updateUniforms();
-  renderPipeline(null);
+  // Idle: a converged still image is not re-traced.  The canvas keeps the
+  // last composited frame; any parameter / camera / post change, un-pausing
+  // or resetting the accumulator marks the frame dirty again.
+  idleSkip = canAccumNow && !dirty && !accReset && accCount >= IDLE_ACCUM;
+  if (!idleSkip) {
+    updateUniforms();
+    renderPipeline(null);
+  }
+  if (idleSkip !== wasIdle) { wasIdle = idleSkip; updateHud(); }
 
   // HUD
-  fpsAccum += frameMs / 1000; fpsFrames++;
+  if (!idleSkip && !document.hidden) {
+    fpsAccum += frameMs / 1000; fpsFrames++;
+  }
   if (fpsAccum > 0.4) {
     fps = fpsFrames / fpsAccum;
     fpsAccum = 0; fpsFrames = 0;
     updateHud();
-    if (P.autoQuality && frameCount > 90) {
-      if (fps < 24 && P.renderScale > 0.45) {
-        P.renderScale = Math.max(0.45, P.renderScale - 0.1);
+    gpuTimerPoll();
+    // autoQuality only governs the interactive (time-evolving) view.  A paused
+    // still improves by sampling, so it must never be downscaled by the FPS
+    // rule; the per-adapter caps still bound its render scale in allocateTargets.
+    if (P.autoQuality && !canAccumNow && !motionReduced && frameCount > 90 && !document.hidden) {
+      const caps = GPU.caps;
+      // Prefer the GPU timer when the adapter exposes it: it measures the
+      // shader itself, not the vsync-throttled rAF cadence.
+      const effFps = (timerExt && gpuTimerPoll() && gpuMs > 0.05) ? 1000 / gpuMs : fps;
+      if (effFps < 24 && P.renderScale > caps.minScale) {
+        P.renderScale = Math.max(caps.minScale, P.renderScale - 0.1);
         allocateTargets(); syncUI();
-      } else if (fps > 58 && P.renderScale < 1.0) {
-        P.renderScale = Math.min(1.0, P.renderScale + 0.05);
+      } else if (effFps > 58 && P.renderScale < Math.min(1.0, caps.maxRenderScale)) {
+        P.renderScale = Math.min(1.0, P.renderScale + 0.05, caps.maxRenderScale);
         allocateTargets(); syncUI();
       }
     }
@@ -541,19 +692,22 @@ function physicsReadout() {
 function updateHud() {
   const p = physicsReadout();
   hudEls.fps.textContent = fps.toFixed(1);
-  hudEls.res.textContent = SH_W + 'x' + SH_H + '  (x' + P.renderScale.toFixed(2) + ')';
-  hudEls.gpu.textContent = GPU_NAME;
+  hudEls.res.textContent = SH_W + 'x' + SH_H + '  (x' + EFF_SCALE.toFixed(2) + ')';
+  hudEls.gpu.textContent = GPU.badge;
+  hudEls.gpu.title = GPU.renderer;
+  const accNow = (P.accumulate && (P.paused || P.timeRate === 0)) ? accCount : 'off';
   const diag = document.getElementById('diag');
   if (diag) {
     diag.innerHTML =
+      (GPU.warn ? '<span style="color:#ffb86b">' + GPU.warn + '</span><br>' : '') +
       '画布缓冲 <b>' + CW + '×' + CH + '</b> · CSS <b>' + canvas.clientWidth + '×' + canvas.clientHeight +
       '</b> · DPR <b>' + (window.devicePixelRatio || 1).toFixed(2) + '</b> · inner <b>' +
       window.innerWidth + '×' + window.innerHeight + '</b> · outer <b>' +
       window.outerWidth + '×' + window.outerHeight + '</b><br>' +
       '光线追踪 <b>' + SH_W + '×' + SH_H + '</b> · <b>' + fps.toFixed(0) + '</b> FPS · 累积 <b>' +
-      ((P.accumulate && (P.paused || P.timeRate === 0)) ? accCount : 'off') + '</b>';
+      (idleSkip ? accNow + '（已收敛·空闲）' : accNow) + '</b>';
   }
-  hudEls.acc.textContent = (P.accumulate && (P.paused || P.timeRate === 0)) ? String(accCount) : 'off';
+  hudEls.acc.textContent = idleSkip ? accNow + ' (收敛)' : String(accNow);
   hudEls.phys.innerHTML =
     '<div><span>观测者半径 r₀</span><b>' + p.r0.toFixed(2) + ' M</b></div>' +
     '<div><span>视野倾角 (盘面)</span><b>' + Math.abs(p.incl).toFixed(1) + '°</b></div>' +
@@ -618,7 +772,11 @@ function measureShadow() {
   const hits = new Uint16Array(CW);
   for (let k = 0; k < n; k++) {
     probeSampleIndex = k;
-    renderPipeline(rt);
+    // The capture mask only depends on the geodesic pass, so draw the
+    // geodesic material straight into the LDR target: no blend, no bloom
+    // pyramid, no composite (9 full-screen passes saved per sample).
+    geoUniforms.uSampleIndex.value = k;
+    drawPass(geoMat, rt);
     // One row only: the read-back is what serialises the pipeline, and the
     // edge has to be found on the centre row anyway.
     renderer.readRenderTargetPixels(rt, 0, y, CW, 1, row);
@@ -729,10 +887,12 @@ const CONTROLS = [
     { k: 'debugMask', t: 'check', l: '阴影掩膜 (白=逃逸, 黑=落入视界)' },
   ]},
   { group: '成像', items: [
-    { k: 'exposure', t: 'range', l: '曝光', min: 0.05, max: 6, step: 0.05, fmt: v => v.toFixed(2) },
-    { k: 'bloom', t: 'range', l: '泛光强度', min: 0, max: 2, step: 0.05, fmt: v => v.toFixed(2) },
-    { k: 'bloomThreshold', t: 'range', l: '泛光阈值', min: 0.2, max: 4, step: 0.05, fmt: v => v.toFixed(2) },
-    { k: 'vignette', t: 'range', l: '暗角', min: 0, max: 1, step: 0.05, fmt: v => v.toFixed(2) },
+    // post: true = affects only the composite pass; must NOT reset the
+    // geodesic accumulator (exposure/bloom tuning on a converged still).
+    { k: 'exposure', t: 'range', l: '曝光', min: 0.05, max: 6, step: 0.05, fmt: v => v.toFixed(2), post: true },
+    { k: 'bloom', t: 'range', l: '泛光强度', min: 0, max: 2, step: 0.05, fmt: v => v.toFixed(2), post: true },
+    { k: 'bloomThreshold', t: 'range', l: '泛光阈值', min: 0.2, max: 4, step: 0.05, fmt: v => v.toFixed(2), post: true },
+    { k: 'vignette', t: 'range', l: '暗角', min: 0, max: 1, step: 0.05, fmt: v => v.toFixed(2), post: true },
     { k: 'dispTMin', t: 'range', l: '显示色温下限 [K]', min: 800, max: 4000, step: 50, fmt: v => v.toFixed(0) },
     { k: 'dispTMax', t: 'range', l: '显示色温上限 [K]', min: 5000, max: 30000, step: 500, fmt: v => v.toFixed(0) },
   ]},
@@ -763,7 +923,7 @@ const PRESETS = {
   '纯引力透镜 (无盘)': { ...PRESET_BASE, dist: 20, elevation: 6, showDisk: 0, starBright: 1.3, bloom: 0.25, fov: 55, maxSteps: 420, tol: 0.025, paused: true },
   'X 射线盘 (T=10⁷ K)': { ...PRESET_BASE, dist: 26, elevation: 11, diskTemp: 1.0e7, colorMode: 1, dispTMin: 2000, dispTMax: 14000, exposure: 0.75, bloom: 0.35, maxSteps: 340, paused: true },
   '牛顿盘对照 (SS 1973)': { ...PRESET_BASE, dist: 26, elevation: 13, fluxModel: 0, paused: true },
-  '高分辨率静帧': { ...PRESET_BASE, dist: 24, elevation: 10, renderScale: 1.5, maxSteps: 800, tol: 0.015, accumulate: true, paused: true, fov: 50 },
+  '高分辨率静帧': { ...PRESET_BASE, dist: 24, elevation: 10, renderScale: 1.5, maxSteps: 800, tol: 0.015, accumulate: true, paused: true, fov: 50, autoQuality: false },
 };
 
 const uiEls = {};   // key -> { input, out, item }
@@ -810,7 +970,7 @@ function buildUI() {
           P[it.k] = parseFloat(input.value);
           out.textContent = it.fmt ? it.fmt(P[it.k]) : P[it.k];
           if (it.cb) it.cb();
-          resetAccumulation();
+          if (!it.post) resetAccumulation();
         });
         ctl.appendChild(input);
         ctl.appendChild(out);
@@ -856,6 +1016,9 @@ function applyPreset(name) {
   camera.updateProjectionMatrix();
   setViewFromOrbit();
   controls.update();
+  // Presets carry renderScale (e.g. the 1.5x high-resolution still), so the
+  // render targets must be re-allocated before the first frame.
+  allocateTargets();
   lastCamKey = '';
   resetAccumulation();
   syncUI();
@@ -944,6 +1107,9 @@ function wireButtons() {
   document.getElementById('btn-expand').addEventListener('click', togglePanel);
 
   window.addEventListener('keydown', (e) => {
+    // Do not steal keys (space, h, f, s, r) from a focused slider / select.
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
     if (e.key === 'h' || e.key === 'H' || e.key === 'f' || e.key === 'F') togglePanel();
     // Esc is the conventional "leave full screen" key: it only ever restores
     // the sidebar, so it cannot be confused with the F/H toggle.
@@ -961,7 +1127,10 @@ wireButtons();
 allocateTargets();
 
 document.getElementById('hud-webgl').textContent =
-  (isWebGL2 ? 'WebGL2' : 'WebGL1') + (halfFloatRT ? ' · RGBA16F' : ' · LDR');
+  (isWebGL2 ? 'WebGL2' : 'WebGL1') + (halfFloatRT ? ' · RGBA16F' : ' · LDR') +
+  (GPU.timerQuery ? ' · GPU计时' : '');
+document.getElementById('hud-gpu').textContent = GPU.badge;
+document.getElementById('hud-gpu').title = GPU.renderer;
 
 // simple capability probe: measure one frame so the user can spot a software fallback
 let probeRT = null;
@@ -1071,7 +1240,11 @@ window.__bh = {
   info: () => ({ gpu: GPU_NAME, webgl2: isWebGL2, hdr: halfFloatRT, fps, accCount,
                  shadowPx: shadowRadiusPx(), dist: camera.position.length(),
                  simTime, traced: SH_W + 'x' + SH_H, scale: P.renderScale,
-                 steps: P.maxSteps, tol: P.tol }),
+                 steps: P.maxSteps, tol: P.tol,
+                 gpuVendor: GPU.vendor, gpuTier: GPU.tier, gpuBackend: GPU.backend,
+                 gpuRenderer: GPU.renderer, gpuSoftware: GPU.software,
+                 gpuTimer: !!timerExt, gpuMs, effectiveScale: EFF_SCALE,
+                 idle: idleSkip, motionReduced }),
 };
 
 tick();

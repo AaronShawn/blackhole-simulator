@@ -60,6 +60,7 @@ uniform float uSpin;        // +1 / -1 : sense of disk rotation
 uniform float uKepler;      // 1 = orbiting disk, 0 = static emitter
 uniform float uDoppler;     // 1 = relativistic shifts on
 uniform float uFluxModel;   // 0 = Shakura-Sunyaev (Newtonian), 1 = Page-Thorne
+uniform float uPTNorm;      // Page-Thorne peak flux, precomputed on the CPU
 uniform float uShowDisk;
 
 uniform float uShowStars;
@@ -79,31 +80,49 @@ float G_B;          // conserved impact parameter b = |L|/E of this ray
 float G_FOBS;       // sqrt(1 - rs/r0): gravitational factor of the camera
 
 // ------------------------------------------------------------- hash / noise ---
+// hash21 drives the per-pixel sub-pixel jitter rotation.  Keep the original
+// sequence untouched so every published shadow-probe / accumulation number
+// keeps reproducing bit-for-bit; it runs once per pixel, so its cost is nil.
 float hash21(vec2 p) {
   p = fract(p * vec2(123.34, 456.21));
   p += dot(p, p + 45.32);
   return fract(p.x * p.y);
 }
 
-vec3 hash33(vec3 p) {
+// Star-cell hash: sine-free (Dave Hoskins style).  The old fract(sin(dot(p,k))*c)
+// form needed three large-argument sin() calls per cell (27 cells per sky
+// pixel) and those sin() arguments are evaluated with different precision on
+// different GPU architectures, so the star field was neither cheap nor
+// guaranteed identical across vendors.  Multiply / fract / dot only.
+vec3 hash33(vec3 p3) {
+  p3 = fract(p3 * vec3(0.1031, 0.1030, 0.0973));
+  p3 += dot(p3, p3.yxz + 33.33);
+  return fract((p3.xxy + p3.yxx) * p3.zyx);
+}
+
+// Value-noise lattice hash.  Deliberately the classic fract(sin(dot))*c form:
+// on D3D11/ANGLE the same HLSL compiler (FXC) is used for NVIDIA, AMD and Intel,
+// so it is bit-identical across vendors AND measurably faster there than a
+// dependency-chained fract hash (the GPU's SFU evaluates sin in parallel).
+float hash31(vec3 p) {
   p = vec3(dot(p, vec3(127.1, 311.7, 74.7)),
            dot(p, vec3(269.5, 183.3, 246.1)),
            dot(p, vec3(113.5, 271.9, 124.6)));
-  return fract(sin(p) * 43758.5453123);
+  return fract(sin(p.x) * 43758.5453123);
 }
 
 float vnoise(vec3 x) {
   vec3 i = floor(x);
   vec3 f = fract(x);
   f = f * f * (3.0 - 2.0 * f);
-  float n000 = hash33(i + vec3(0.0, 0.0, 0.0)).x;
-  float n100 = hash33(i + vec3(1.0, 0.0, 0.0)).x;
-  float n010 = hash33(i + vec3(0.0, 1.0, 0.0)).x;
-  float n110 = hash33(i + vec3(1.0, 1.0, 0.0)).x;
-  float n001 = hash33(i + vec3(0.0, 0.0, 1.0)).x;
-  float n101 = hash33(i + vec3(1.0, 0.0, 1.0)).x;
-  float n011 = hash33(i + vec3(0.0, 1.0, 1.0)).x;
-  float n111 = hash33(i + vec3(1.0, 1.0, 1.0)).x;
+  float n000 = hash31(i + vec3(0.0, 0.0, 0.0));
+  float n100 = hash31(i + vec3(1.0, 0.0, 0.0));
+  float n010 = hash31(i + vec3(0.0, 1.0, 0.0));
+  float n110 = hash31(i + vec3(1.0, 1.0, 0.0));
+  float n001 = hash31(i + vec3(0.0, 0.0, 1.0));
+  float n101 = hash31(i + vec3(1.0, 0.0, 1.0));
+  float n011 = hash31(i + vec3(0.0, 1.0, 1.0));
+  float n111 = hash31(i + vec3(1.0, 1.0, 1.0));
   return mix(mix(mix(n000, n100, f.x), mix(n010, n110, f.x), f.y),
              mix(mix(n001, n101, f.x), mix(n011, n111, f.x), f.y), f.z);
 }
@@ -195,8 +214,9 @@ vec3 starField(vec3 dir) {
     uv = dir.xy / max(a.z, 1e-6); face = dir.z > 0.0 ? 4.0 : 5.0;
   }
 
+  // Scale per level kept as a running product instead of pow(2.35, L).
+  float sc = 34.0;
   for (int L = 0; L < 3; L++) {
-    float sc = 34.0 * pow(2.35, float(L));
     vec2 g = uv * sc;
     vec2 cell = floor(g);
     vec2 f = fract(g);
@@ -206,19 +226,32 @@ vec3 starField(vec3 dir) {
         vec2 c = cell + vec2(float(ox), float(oy));
         vec3 h = hash33(vec3(c, face * 19.7 + float(L) * 57.3));
         vec2 sp = vec2(h.x, h.y) * 0.8 + 0.1;
-        float d = length(f - vec2(float(ox), float(oy)) - sp);
-        float mag = pow(h.z, 9.0);
+        vec2 dv = f - vec2(float(ox), float(oy)) - sp;
+        float d2 = dot(dv, dv);
         float size = 0.008 + 0.030 * h.z * h.z;
-        float psf = exp(-d * d / (2.0 * size * size));
+        // The PSF is narrower than 4.5 sigma for every star (size <= 0.038
+        // cell), i.e. below 1e-4 of the peak outside that radius.  Almost all
+        // of the 27 cells are empty, so reject them before the expensive
+        // 1/T colour computation instead of computing 27 Planck spectra per
+        // pixel.
+        if (d2 > 20.0 * size * size) continue;
+        float hz2 = h.z * h.z;
+        float hz3 = hz2 * h.z;
+        float mag = hz3 * hz3 * hz3;            // h.z^9
+        float psf = exp(-d2 / (2.0 * size * size));
         float T = mix(2800.0, 24000.0, pow(h.z, 0.6));
         col += planckRGB(T) * (mag * psf * 18.0 * lw);
       }
     }
+    sc *= 2.35;
   }
 
   // faint galactic band + nebulosity
   vec3 bn = normalize(vec3(0.31, 0.87, -0.38));
-  float band = exp(-pow(dot(dir, bn) / 0.30, 2.0));
+  // (t*t instead of pow(t, 2.0): pow() with a negative base is undefined in
+  // GLSL and yields NaN on some drivers/vendor backends.)
+  float bandT = dot(dir, bn) / 0.30;
+  float band = exp(-bandT * bandT);
   float neb = fbm(dir * 3.2) * 0.65 + 0.5 * fbm(dir * 9.0);
   col += vec3(0.30, 0.42, 0.72) * band * neb * 0.020;
   col += vec3(0.55, 0.40, 0.28) * band * band * 0.010;
@@ -241,7 +274,8 @@ float diskWindow(float r) {
 //     which peaks exactly at r = (49/36) r_in.
 float diskFluxSS(float r) {
   float rp = 1.3611111 * uDiskInner;          // (49/36) r_in
-  float F = 7.0 * (1.0 - sqrt(uDiskInner / r)) * pow(rp / r, 3.0);
+  float w = rp / r;
+  float F = 7.0 * (1.0 - sqrt(uDiskInner / r)) * w * w * w;
   return max(F, 0.0);
 }
 
@@ -270,8 +304,10 @@ float ptRawFlux(float r, float rin) {
 
 float diskFluxPT(float r) {
   float rin = max(uDiskInner, 3.001);
-  float pk = ptRawFlux(1.5918219 * rin, rin); // peak at 1.5918 r_in (r_in = 6M)
-  return max(ptRawFlux(r, rin) / max(pk, 1e-30), 0.0);
+  // The normalisation peak is a pure function of uDiskInner; it is computed
+  // once per parameter change on the CPU (uPTNorm) instead of re-evaluating
+  // ptRawFlux() -- sqrt + log -- on every volumetric sample.
+  return max(ptRawFlux(r, rin) / max(uPTNorm, 1e-30), 0.0);
 }
 
 // temperature follows  T ~ F^(1/4),  emission j ~ F (Stefan-Boltzmann).
@@ -280,7 +316,8 @@ float diskFlux(float r) {
 }
 
 vec3 diskSource(float r, vec3 pm, vec3 tdir, float Fh) {
-  float Te = uDiskTemp * pow(max(Fh, 1e-8), 0.25);
+  // Fh^(1/4) via two square roots (no pow()).
+  float Te = uDiskTemp * sqrt(sqrt(max(Fh, 1e-8)));
 
   // --- relativistic frequency shift ---------------------------------------
   //   g = nu_obs / nu_emit = 1 / ( u^t sqrt(1-rs/r0) (1 + Omega b_axis) )
@@ -293,7 +330,7 @@ vec3 diskSource(float r, vec3 pm, vec3 tdir, float Fh) {
   float Lmag = length(Lvec);
   float bAxis = (Lmag > 1e-9) ? G_B * (Lvec.y / Lmag) : 0.0;
 
-  float Omega = uKepler * uSpin / pow(r, 1.5);  // dpsi/dt of the emitter
+  float Omega = uKepler * uSpin / (r * sqrt(r));   // dpsi/dt of the emitter
   float ut = (uKepler > 0.5)
       ? inversesqrt(max(1.0 - 3.0 / r, 1e-3))
       : inversesqrt(max(1.0 - 2.0 / r, 1e-3));
@@ -314,7 +351,8 @@ vec3 diskSource(float r, vec3 pm, vec3 tdir, float Fh) {
   }
 
   // bolometric beaming: I_obs = g^4 I_emit ; emissivity ~ sigma T^4 ~ F
-  float Irel = uDiskBright * Fh * pow(g, 4.0);
+  float g2 = g * g;
+  float Irel = uDiskBright * Fh * g2 * g2;
   return planckRGB(Tdisp) * Irel;
 }
 
@@ -386,7 +424,10 @@ void main() {
   float phi = 0.0;
   bool captured = false;
 
-  for (int i = 0; i < 4096; i++) {
+  // Static bound 1024 covers the full UI range (maxSteps <= 900) while keeping
+  // the loop small enough for D3D11/ANGLE HLSL compilers (FXC on AMD/Intel)
+  // to compile quickly; the previous 4096 bound only inflated compile time.
+  for (int i = 0; i < 1024; i++) {
     if (i >= uMaxSteps) break;
     if (u > 0.5) { captured = true; break; }              // r < rs
     if (u < uMin && du < 0.0) break;                      // escaped to infinity
@@ -406,7 +447,9 @@ void main() {
     vec3 p2 = (c2 * G_E1 + s2 * G_E2) / max(s.x, 1e-7);
 
     // ---- volumetric accretion-disk emission (front-to-back transfer) -----
-    if (uShowDisk > 0.5 && trans > 0.002) {
+    // The capture-mask probe (uDebugMask) only needs the captured flag, so the
+    // whole disk / turbulence path is skipped there.
+    if (uShowDisk > 0.5 && uDebugMask < 0.5 && trans > 0.002) {
       float r1 = 1.0 / max(u, 1e-7);
       float r2 = 1.0 / max(s.x, 1e-7);
       float Hm = uDiskThick * max(r1, r2);
@@ -435,7 +478,8 @@ void main() {
           float kk = 1.0 / (H * sqrt(2.0));
           avg = abs(sqrt(PI * 0.5) * H * (erfApprox(yb * kk) - erfApprox(ya * kk)) / dy);
         }
-        float rho = pow(uDiskInner / rm, 2.0) * diskWindow(rm);
+        float ri = uDiskInner / rm;
+        float rho = ri * ri * diskWindow(rm);
         float dtau = min(uDiskOpacity * rho * dl * avg, 6.0);
         if (dtau > 1e-5) {
           float Fh = diskFlux(rm);
@@ -445,7 +489,7 @@ void main() {
             // turbulent advection pattern in the co-rotating frame
             if (uTurb > 0.001) {
               float psi = atan(pm.z, pm.x);
-              float Om = uKepler * uSpin / pow(rm, 1.5);
+              float Om = uKepler * uSpin / (rm * sqrt(rm));
               float psiRel = psi - Om * uTime;
               vec3 q = vec3(rm * cos(psiRel), rm * sin(psiRel), rm * 0.30) / 2.2;
               float nz = 0.62 * vnoise(q) + 0.38 * vnoise(q * 2.3 + 5.3);
@@ -467,7 +511,7 @@ void main() {
   }
 
   // ---- background star field through the remaining transmittance ----------
-  if (!captured && uShowStars > 0.5 && trans > 0.002) {
+  if (!captured && uShowStars > 0.5 && uDebugMask < 0.5 && trans > 0.002) {
     float c = cos(phi), sn = sin(phi);
     vec3 er = c * G_E1 + sn * G_E2;
     vec3 ep = -sn * G_E1 + c * G_E2;

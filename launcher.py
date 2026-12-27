@@ -15,7 +15,7 @@ Dependency: pywebview (bundled by PyInstaller, nothing to install for users).
 """
 
 import os
-import socket
+
 import sys
 import threading
 import time
@@ -67,12 +67,58 @@ def resource_root() -> str:
     return base
 
 
-def free_port() -> int:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind(("127.0.0.1", 0))
-    port = s.getsockname()[1]
-    s.close()
-    return port
+def webview2_gpu_args() -> str:
+    """Chromium flags handed to the WebView2 browser process.
+
+    The renderer is a WebGL2 shader workload; on Windows ANGLE turns that into
+    D3D11 HLSL, which is the hardware path shared by NVIDIA, AMD and Intel /
+    AMD integrated adapters.  The legacy blocklist disables WebGL on plenty of
+    older iGPUs and AMD drivers, so it is ignored; ``--force_high_performance_gpu``
+    is what makes a hybrid laptop (NVIDIA Optimus / AMD switchable with an
+    integrated panel GPU) pick the discrete adapter for the WebGL context
+    instead of the panel's iGPU.  An explicit override is available through
+    the BH_GPU_ARGS environment variable (e.g. to pin ``--use-angle=vulkan``
+    or to drop a flag on a driver that misbehaves).
+    """
+    override = os.environ.get("BH_GPU_ARGS", "").strip()
+    if override:
+        return override
+    return " ".join([
+        "--ignore-gpu-blocklist",
+        "--enable-gpu-rasterization",
+        "--enable-zero-copy",
+        "--force_high_performance_gpu",
+    ])
+
+
+def list_display_adapters():
+    """Best-effort list of installed display adapters (registry, Windows only).
+
+    Printed at startup so that a bug report shows right away whether the
+    machine is NVIDIA + Intel hybrid, AMD + Intel hybrid, a single iGPU, ...
+    """
+    try:
+        import winreg
+        path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        names = []
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as root:
+            i = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(root, i)
+                except OSError:
+                    break
+                i += 1
+                try:
+                    with winreg.OpenKey(root, sub) as sk:
+                        desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                        if desc:
+                            names.append(str(desc))
+                except OSError:
+                    pass
+        return names
+    except Exception:
+        return []
 
 
 class QuietHandler(SimpleHTTPRequestHandler):
@@ -80,13 +126,22 @@ class QuietHandler(SimpleHTTPRequestHandler):
         pass
 
     def end_headers(self):
-        self.send_header("Cache-Control", "no-store")
+        # The WebView2 profile directory is persistent (private_mode=False),
+        # so only the tiny app files are served no-store; the 2.1 MB vendored
+        # three.js is cacheable and is not re-downloaded/re-parsed on every start.
+        path = (self.path or "").split("?", 1)[0]
+        if "/vendor/" in path:
+            self.send_header("Cache-Control", "public, max-age=604800")
+        else:
+            self.send_header("Cache-Control", "no-store")
         SimpleHTTPRequestHandler.end_headers(self)
 
 
 def start_server(web_dir: str) -> ThreadingHTTPServer:
     handler = partial(QuietHandler, directory=web_dir)
-    httpd = ThreadingHTTPServer(("127.0.0.1", free_port()), handler)
+    # Bind port 0 directly: asking the OS for a free port, closing it and
+    # re-binding later is racy.
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
@@ -219,11 +274,20 @@ def main() -> int:
     print("[*] dpi scale %.2f | work area %dx%d px (%.0fx%.0f logical) | window %dx%d logical"
           % (scale, sw, sh, logical_w, logical_h, win_w, win_h))
 
-    # Let WebView2 ignore the GPU blocklist and prefer the discrete GPU.
-    os.environ.setdefault(
-        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
-        "--ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy",
-    )
+    # Force WebView2 onto the hardware D3D11 path and prefer the discrete GPU
+    # on hybrid laptops (see webview2_gpu_args for details / BH_GPU_ARGS).
+    gpu_args = webview2_gpu_args()
+    os.environ.setdefault("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", gpu_args)
+    print("[*] webview2 gpu args:", gpu_args)
+    adapters = list_display_adapters()
+    if adapters:
+        print("[*] display adapters:", "; ".join(adapters))
+        if len(adapters) > 1:
+            print("[*] multiple adapters detected (hybrid graphics): "
+                  "--force_high_performance_gpu requests the discrete GPU; "
+                  "if the HUD still names the iGPU, set Windows Settings > "
+                  "System > Display > Graphics for BlackHoleSimulator.exe to "
+                  "'High performance'.")
 
     serve_only = "--server-only" in args or "--browser" in args
     fullscreen = "--fullscreen" in args

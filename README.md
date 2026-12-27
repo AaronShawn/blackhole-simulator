@@ -48,7 +48,7 @@ gravitational redshift and volumetric radiative transfer. [English README »](RE
 - **相对论效应**：多普勒集束 `I ∝ g⁴`、引力红移、黑体色温移动 `T_obs = g·T_emit`、光子环、爱因斯坦环
 - **自检**：一键测量渲染阴影半径并与解析值 `b_c√(1-rₛ/r₀)/r₀` 对比（亚像素一致）
 - **交互**：OrbitControls 旋转/缩放、6 组预设、可收起侧栏全屏预览、实时物理读数面板
-- **性能**：HDR 累积降噪、三级泛光、自适应分辨率；NVIDIA 走 D3D11/ANGLE 硬件加速
+- **性能**：HDR 累积降噪、三级泛光、自适应分辨率；NVIDIA / AMD / 核显统一走 D3D11(ANGLE) 硬件加速，混合显卡自动请求独显
 - **便携**：PyInstaller + WebView2 打包成绿色文件夹，双击 `BlackHoleSimulator.exe` 即用
 
 ## 配套论文
@@ -283,10 +283,13 @@ b_axis = (L·ŷ)/E        ← 光子角动量在盘自转轴上的分量（不�
 
 - 渲染是**纯片元着色器**负载（每像素 100–900 次 RK4），完全并行，天生适合独立显卡
 - WebView2 默认使用 D3D11/ANGLE；`launcher.py` 额外传入
-  `--ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy`
-- 双显卡笔记本强制独显：Windows 设置 → 系统 → 显示 → 图形 → 添加 `BlackHoleSimulator.exe` → 高性能，
-  或在 NVIDIA 控制面板指定「高性能 NVIDIA 处理器」
-- 右上角角标实时显示 GPU 名称，可直接确认是否在用独显
+  `--ignore-gpu-blocklist --enable-gpu-rasterization --enable-zero-copy --force_high_performance_gpu`
+  （可用环境变量 `BH_GPU_ARGS` 整体覆盖，例如指定 `--use-angle=vulkan`）
+- 双显卡笔记本强制独显：`--force_high_performance_gpu` 已自动请求独显；若右上角仍显示核显，
+  再到 Windows 设置 → 系统 → 显示 → 图形 → 添加 `BlackHoleSimulator.exe` → 高性能，
+  或在 NVIDIA / AMD 控制面板指定「高性能 GPU」
+- 右上角角标实时显示 `厂商 · 类别 · 后端`（如 `NVIDIA · 独立显卡 · D3D11`、`Intel · 核显/APU · D3D11`、
+  `AMD · 独立显卡 · D3D11`），鼠标悬停可看完整 `ANGLE (...)` 字符串
 - 参考数据：本机测试环境只有 **Intel UHD 集显**（`ANGLE (Intel, Intel(R) UHD Graphics, D3D11)`，
   即走 D3D11 的**硬件**路径而非软件光栅化），1500×860 窗口、约 1.7 Mpx、默认 300 步 ≈ 20 FPS；
   同一着色器在配备 NVIDIA 独立显卡的机器上会更快，但本项目未在独显机器上实测，故不给出量化外推
@@ -295,6 +298,22 @@ b_axis = (L·ŷ)/E        ← 光子角动量在盘自转轴上的分量（不�
   阴影半径以 CSS 像素计恒为 `145.2455` px —— **偏差 ≤ 0.05 px**，即面板开合不会让黑洞偏离主画面中心
 - 侧栏滚动条已主题化（`scrollbar-width: thin` + 半透明滑块 + 全透明轨道 + 5 条 `::-webkit-scrollbar` 规则），
   不再出现默认的白色系统滚动条；`H` / `F` / `Esc` 三条键位路径与鼠标点击得到逐字段相同的读数
+
+### 多厂商适配（NVIDIA / AMD / Intel & AMD 核显）
+
+物理着色器在所有适配器上完全相同，差异只体现在像素预算与画质调度上（`web/src/gpu.js`）：
+
+- **适配器识别**：从 `WEBGL_debug_renderer_info` 解析厂商、类别与后端，分为 独立显卡 / 核显·APU / 软件光栅化
+  三档；HUD 角标与 `__bh.info()` 暴露 `gpuVendor / gpuTier / gpuBackend / gpuSoftware`
+- **每档像素预算**：独显 2.2 Mpx 画布 / 5.0 Mpx 追踪 / renderScale ≤ 1.5；核显 2.2 / 3.6 / ≤ 1.25；
+  软件光栅化 0.75 / 1.0 / ≤ 1.0 并在画面右上角给出警告。超出预算时实际追踪比例被钳制并计入 `effectiveScale`
+- **GPU 计时驱动的自适应分辨率**：优先用 `EXT_disjoint_timer_query_webgl2` 量真实 GPU 耗时（与垂直同步无关），
+  不可用时回退 rAF FPS；暂停 / 静止累积期间不降分辨率
+- **运动降采样**：自动分辨率开启时，拖动 / 滚轮缩放期间追踪比例临时乘 0.6–0.65，停手约 0.3 s 后恢复全质量并重新累积
+- **静止空闲跳过**：暂停且已累积 256 帧后停止重算测地线（画布保留收敛画面），参数 / 相机 / 后期滑块有变化才重新绘制
+- **跨厂商着色器硬化**：星点哈希去掉大参数 `sin()`；`pow(负底数)` 改为乘法；Page–Thorne 峰值归一移到 CPU（`uPTNorm`）；
+  静态循环上界 4096→1024 缩短 AMD/Intel 驱动的 FXC 编译时间；阴影掩膜探针直接走测地线单 pass（24 帧共省 9 个全屏 pass/帧）
+- **LDR 兜底**：缺少 `EXT_color_buffer_float` 时自动退回 RGBA8 目标（功能可用，仅损失 HDR 动态范围）
 
 ## 项目结构
 
@@ -306,6 +325,7 @@ b_axis = (L·ŷ)/E        ← 光子角动量在盘自转轴上的分量（不�
 │  ├─ style.css                # 深色 UI、可收起侧栏、细滚动条
 │  ├─ src/
 │  │  ├─ main.js               # 渲染管线、OrbitControls、累积、泛光、UI、阴影半径测量
+│  │  ├─ gpu.js                # 适配器/厂商识别（NVIDIA/AMD/Intel/核显/软件）与分档像素预算
 │  │  └─ shaders.js            # ★ GLSL：Schwarzschild 测地线 + 盘辐射转移 + 后处理
 │  └─ vendor/                  # three.module.js / three.core.js / OrbitControls.js（内置）
 ├─ tools/

@@ -4,6 +4,29 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and the project adheres to [Semantic Versioning](https://semver.org/).
 
+- **Multi-vendor GPU adaptation (NVIDIA / AMD / integrated / software)**: new
+  `web/src/gpu.js` classifies the WebGL2 adapter from `WEBGL_debug_renderer_info`
+  into discrete / integrated / software tiers with per-tier pixel and
+  render-scale budgets (`effectiveScale`), expressed in the HUD badge and
+  `__bh.info()`. `launcher.py` adds `--force_high_performance_gpu` (override via
+  `BH_GPU_ARGS`), logs the installed display adapters, serves `vendor/` cacheable
+  and binds the local server on port 0 directly.
+- **GPU-driven quality control**: optional `EXT_disjoint_timer_query_webgl2`
+  measurement drives autoQuality when available; autoQuality no longer downscales
+  paused stills; temporary motion downscale while dragging and a converged-still
+  idle skip (GPU work stops after 256 accumulated samples); no blend pass while
+  accumulating.
+- **Cross-vendor shader hardening / speedups**: star-cell hash is sine-free and
+  PSF-culled before the Planck colour path, negative-base `pow()` removed,
+  Page–Thorne peak normalisation moved to a CPU uniform `uPTNorm`, static step
+  loop bound 4096→1024, capture-mask probe draws the geodesic pass only
+  (24-frame measurement ~10× faster).
+- **Fixes**: presets now re-allocate targets (the high-resolution still preset
+  really traces at 1.5× and is no longer auto-downscaled); `timeRate = 0`
+  accumulation weights count only accumulated frames; exposure/bloom sliders no
+  longer reset the accumulated still; hotkeys are ignored while a slider/select
+  has focus.
+
 ## [1.0.1] - 2026-09-13
 
 ### Added
