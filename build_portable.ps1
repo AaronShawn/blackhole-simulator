@@ -21,9 +21,7 @@ pyinstaller --noconfirm --clean --windowed --onedir `
   launcher.py
 
 Write-Host "[3/3] copying docs into the portable folder ..."
-# (wildcards: this script is ASCII, the doc file name is Chinese)
 Copy-Item *.md dist\BlackHoleSimulator\ -Force
-Copy-Item *.txt dist\BlackHoleSimulator\ -Force
 New-Item -ItemType Directory -Force -Path dist\BlackHoleSimulator\docs | Out-Null
 Copy-Item docs\*.webp dist\BlackHoleSimulator\docs\ -Force -ErrorAction SilentlyContinue
 Copy-Item docs\*.png  dist\BlackHoleSimulator\docs\ -Force -ErrorAction SilentlyContinue

@@ -343,8 +343,7 @@ b_axis = (L·ŷ)/E        ← 光子角动量在盘自转轴上的分量（不�
 │  └─ tools/                   #   grref.py 独立 GR 参考实现 + 绘图/表格/实测脚本
 ├─ assets/                     # 图标
 ├─ docs/                       # 截图
-├─ build_portable.ps1          # 一键打包绿色版
-└─ publish.ps1                 # 一键创建 GitHub 仓库并推送
+└─ build_portable.ps1          # 本地打包绿色版（与 CI 同流程）
 ```
 
 ## 已知近似与边界

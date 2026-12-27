@@ -43,7 +43,6 @@ jobs:
         shell: pwsh
         run: |
           Copy-Item *.md dist/BlackHoleSimulator/ -Force
-          Copy-Item *.txt dist/BlackHoleSimulator/ -Force
           New-Item -ItemType Directory -Force -Path dist/BlackHoleSimulator/docs | Out-Null
           Copy-Item docs/*.webp dist/BlackHoleSimulator/docs/ -Force -ErrorAction SilentlyContinue
 
